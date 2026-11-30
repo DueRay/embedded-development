@@ -1,0 +1,11 @@
+menu "Weather logger"
+
+    config APP_IDLE_TIMEOUT_S
+        int "Idle timeout, s"
+        range 5 600
+        default 30
+        help
+            If you do not touch the encoder for this time, the display
+            goes back to the main screen.
+
+endmenu

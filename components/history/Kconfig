@@ -1,0 +1,11 @@
+menu "History (ring buffer)"
+
+    config HISTORY_CAPACITY
+        int "Number of records"
+        range 10 100000
+        default 1000
+        help
+            Number of records in the ring buffer. One record is 10 bytes,
+            so 1000 records use 10 KB of RAM.
+
+endmenu
