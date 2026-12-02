@@ -6,17 +6,18 @@
 
 static const char *TAG = "encoder";
 
-#define POLL_US          5000      // період опитування
-#define BTN_DEBOUNCE_MS  30        // кнопка має бути стабільною стільки часу
+#define BTN_DEBOUNCE_US  30000     // кнопка має бути стабільною стільки часу
 #define PCNT_LIMIT       1000      // межа апаратного лічильника, далі значення накопичує драйвер
 #define GLITCH_NS        10000     // апаратний фільтр завад, нс (максимум ~12.7 мкс)
-#define QUEUE_LEN        16
 
 static encoder_config_t s_cfg;
 static pcnt_unit_handle_t s_pcnt;
-static QueueHandle_t s_queue;
-static esp_timer_handle_t s_timer;
 static int s_pos;                  // значення лічильника в останньому положенні фіксації
+
+/* Стан кнопки для антибрязкоту */
+static int s_btn_stable = 1;       // підтверджений рівень (1 = відпущена)
+static int s_btn_raw = 1;          // останній прочитаний рівень
+static int64_t s_btn_change_us;    // час останньої зміни рівня
 
 const char *encoder_event_name(encoder_event_t ev)
 {
@@ -28,61 +29,54 @@ const char *encoder_event_name(encoder_event_t ev)
     }
 }
 
-static void push(encoder_event_t ev)
+/* Повертає true, коли кнопку натиснули. Рівень має бути стабільним BTN_DEBOUNCE_US. */
+static bool poll_button(void)
 {
-    /* Таймаут 0: якщо черга повна, подію відкидаємо, але таймер не блокуємо */
-    if (xQueueSend(s_queue, &ev, 0) != pdTRUE) {
-        ESP_LOGD(TAG, "Черга повна, подія %s втрачена", encoder_event_name(ev));
+    int64_t now = esp_timer_get_time();
+    int raw = gpio_get_level(s_cfg.pin_sw);
+    if (raw != s_btn_raw) {
+        s_btn_raw = raw;
+        s_btn_change_us = now;
+        return false;
     }
+    if (raw == s_btn_stable || now - s_btn_change_us < BTN_DEBOUNCE_US) {
+        return false;
+    }
+    s_btn_stable = raw;
+    return s_btn_stable == 0;
 }
 
 /* Клік зараховується тільки після повного кроку від останнього положення (гістерезис),
- * тому брязкіт на межі не дає хибної зміни напрямку. */
-static void poll_rotation(void)
+ * тому брязкіт на межі не дає хибної зміни напрямку. Один клік за виклик. */
+static bool poll_rotation(encoder_event_t *ev)
 {
     int count = 0;
     if (pcnt_unit_get_count(s_pcnt, &count) != ESP_OK) {
-        return;
+        return false;
     }
-    while (count - s_pos >= s_cfg.edges_per_detent) {
+    if (count - s_pos >= s_cfg.edges_per_detent) {
         s_pos += s_cfg.edges_per_detent;
-        push(s_cfg.reverse ? ENC_CCW : ENC_CW);
+        *ev = s_cfg.reverse ? ENC_CCW : ENC_CW;
+        return true;
     }
-    while (s_pos - count >= s_cfg.edges_per_detent) {
+    if (s_pos - count >= s_cfg.edges_per_detent) {
         s_pos -= s_cfg.edges_per_detent;
-        push(s_cfg.reverse ? ENC_CW : ENC_CCW);
+        *ev = s_cfg.reverse ? ENC_CW : ENC_CCW;
+        return true;
     }
+    return false;
 }
 
-static void poll_button(void)
+bool encoder_poll(encoder_event_t *ev)
 {
-    static int stable = 1;       // підтверджений рівень (1 = відпущена)
-    static int last_raw = 1;
-    static int same_ms = 0;
-
-    int raw = gpio_get_level(s_cfg.pin_sw);
-    if (raw != last_raw) {
-        last_raw = raw;
-        same_ms = 0;
-        return;
+    if (!s_pcnt) {
+        return false;
     }
-    if (raw == stable) {
-        return;
+    if (poll_button()) {
+        *ev = ENC_PRESS;
+        return true;
     }
-    same_ms += POLL_US / 1000;
-    if (same_ms < BTN_DEBOUNCE_MS) {
-        return;
-    }
-    stable = raw;
-    if (stable == 0) {
-        push(ENC_PRESS);
-    }
-}
-
-static void timer_cb(void *arg)
-{
-    poll_rotation();
-    poll_button();
+    return poll_rotation(ev);
 }
 
 static esp_err_t pcnt_setup(void)
@@ -131,19 +125,14 @@ static esp_err_t pcnt_setup(void)
     return ESP_OK;
 }
 
-esp_err_t encoder_init(const encoder_config_t *cfg, QueueHandle_t *out_queue)
+esp_err_t encoder_init(const encoder_config_t *cfg)
 {
-    if (s_queue) {
+    if (s_pcnt) {
         return ESP_ERR_INVALID_STATE;
     }
     s_cfg = *cfg;
     if (s_cfg.edges_per_detent != 2) {
         s_cfg.edges_per_detent = 4;
-    }
-
-    s_queue = xQueueCreate(QUEUE_LEN, sizeof(encoder_event_t));
-    if (!s_queue) {
-        return ESP_ERR_NO_MEM;
     }
 
     ESP_RETURN_ON_ERROR(pcnt_setup(), TAG, "PCNT");
@@ -157,15 +146,7 @@ esp_err_t encoder_init(const encoder_config_t *cfg, QueueHandle_t *out_queue)
     };
     ESP_RETURN_ON_ERROR(gpio_config(&btn), TAG, "button GPIO");
 
-    const esp_timer_create_args_t targs = {
-        .callback = timer_cb,
-        .name = "encoder",
-    };
-    ESP_RETURN_ON_ERROR(esp_timer_create(&targs, &s_timer), TAG, "timer");
-    ESP_RETURN_ON_ERROR(esp_timer_start_periodic(s_timer, POLL_US), TAG, "timer start");
-
     ESP_LOGI(TAG, "A=GPIO%d, B=GPIO%d, SW=GPIO%d, %d фронти на клік",
              s_cfg.pin_a, s_cfg.pin_b, s_cfg.pin_sw, s_cfg.edges_per_detent);
-    *out_queue = s_queue;
     return ESP_OK;
 }

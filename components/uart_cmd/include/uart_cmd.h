@@ -1,5 +1,6 @@
-// Розбір текстових команд UART. Окрема задача читає рядки (кінець рядка CR або LF),
-// повертає символи назад (ехо), розбирає команду і викликає обробник застосунку.
+// Розбір текстових команд UART. Головний цикл викликає uart_cmd_poll(): функція бере
+// байти, які вже прийшли, без очікування, збирає рядок (кінець рядка CR або LF),
+// повертає символи назад (ехо) і розбирає команду.
 #pragma once
 
 #include <stdbool.h>
@@ -31,15 +32,20 @@ typedef struct {
     const char *error;          // пояснення для UART_CMD_INVALID
 } uart_cmd_t;
 
-// Обробник викликається в задачі uart_cmd
-typedef void (*uart_cmd_handler_t)(const uart_cmd_t *cmd);
-
 // Розбирає один рядок. Регістр літер команди не має значення.
 // Повертає false для порожнього рядка.
 bool uart_cmd_parse(const char *line, uart_cmd_t *out);
 
-// Встановлює драйвер UART і запускає задачу читання команд
-esp_err_t uart_cmd_start(uart_port_t port, int baud, uart_cmd_handler_t handler);
+// Встановлює драйвер UART
+esp_err_t uart_cmd_init(uart_port_t port, int baud);
+
+// Читає прийняті байти, не чекає. Повертає true, коли рядок завершено і команда в *out.
+// За один виклик повертає не більше однієї команди.
+bool uart_cmd_poll(uart_cmd_t *out);
+
+// Вільне місце в буфері передачі, байт. Довгий вивід (DUMP) пишемо частинами,
+// щоб printf не чекав і головний цикл не зупинявся.
+size_t uart_cmd_tx_free(void);
 
 // Текст довідки для команди HELP
 const char *uart_cmd_help_text(void);

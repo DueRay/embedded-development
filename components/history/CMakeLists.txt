@@ -1,3 +1,3 @@
 idf_component_register(SRCS "history.c"
                        INCLUDE_DIRS "include"
-                       PRIV_REQUIRES freertos log)
+                       PRIV_REQUIRES log)

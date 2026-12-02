@@ -35,9 +35,9 @@ The project has one ESP-IDF component for each driver. The `main` folder has the
 | `components/ssd1306` | The display driver: frame buffer, 5x7 font, text at scale 1 or 2 |
 | `components/ds1307` | Read and write the time, conversion to Unix time and back |
 | `components/bme280` | Start, read and compensation. T in 0.01 °C, H in 0.01 %, P in Pa |
-| `components/encoder` | Quadrature signal: events `ENC_CW`, `ENC_CCW`, `ENC_PRESS` |
+| `components/encoder` | Quadrature signal and button. `encoder_poll()` returns the events `ENC_CW`, `ENC_CCW`, `ENC_PRESS` |
 | `components/history` | Ring buffer of records in RAM |
-| `components/uart_cmd` | UART command parser |
+| `components/uart_cmd` | UART line input without a wait (`uart_cmd_poll()`) and the command parser |
 | `main/main.c` | Main loop, application state, screens and menu |
 
 ### Record format
@@ -69,12 +69,16 @@ The program keeps its own app time. The screen, the records and the `GET` comman
 
 At start, the program initializes the I²C bus, the display, the RTC, the BME280, the history, the encoder and the UART, in this sequence.
 
-The main loop does these steps:
+The program has one main loop and no other tasks, mutexes or queues. Each step of the loop examines a condition and does not wait. The loop does these steps every 10 ms:
 
 1. It reads the RTC and the sensor every 250 ms.
 2. When the record interval is over, it adds a record to the history. It writes each record to the log with `ESP_LOGI`.
-3. It processes the encoder events from the queue. It waits up to 50 ms for an event.
-4. It draws the screen again if the data changed.
+3. It polls the encoder with `encoder_poll()`. The PCNT hardware counter counts the turns between two polls, so the loop does not lose clicks.
+4. It polls the UART with `uart_cmd_poll()`. The function reads only the bytes that are in the driver buffer and returns a command when you push Enter.
+5. It goes back to the main screen after the idle timeout.
+6. It draws the screen again if the data changed.
+
+`DUMP` is a state machine with 2 states: `DUMP_IDLE` and `DUMP_RUN`. 1000 records are approximately 45 KB, and at 115200 baud the output takes approximately 4 s. In the `DUMP_RUN` state, each pass of the loop prints only the lines that fit in the UART transmit buffer. Thus the encoder, the display and the records continue to operate during `DUMP`.
 
 The interface is a state machine (`ui_mode_t`) with 5 states: `UI_BROWSE`, `UI_HIST`, `UI_INTERVAL`, `UI_TIME`, `UI_CLEAR`. If you do not touch the encoder for 30 s, the device goes back to the main screen. To change the timeout, set `APP_IDLE_TIMEOUT_S` in `idf.py menuconfig` → *Weather logger*.
 
@@ -114,7 +118,7 @@ The commands use UART0 at 115200 baud. Connect the USB cable to the board port w
 | `DUMP` | Prints the history as CSV: `idx,timestamp,datetime,temp_C,hum_pct,press_hPa` |
 | `CLEAR` | Deletes the history |
 
-`DUMP` prints the records from the oldest to the newest. A record with `timestamp` = 0 has an empty `datetime` column. Log lines (they start with `I (`) can appear between the CSV lines. Remove these lines before you import the CSV.
+`DUMP` prints the records from the oldest to the newest. A record with `timestamp` = 0 has an empty `datetime` column. During `DUMP`, the program does not write information messages from the `app` log, and it keeps new commands in the buffer until the output ends.
 
 Example:
 

@@ -1,13 +1,11 @@
 // Інкрементальний енкодер з кнопкою (KY-040).
 // Квадратурний сигнал рахує апаратний лічильник PCNT у режимі X4.
-// Таймер кожні 5 мс перевіряє лічильник і кнопку та кладе події в чергу.
+// Головний цикл викликає encoder_poll(): функція читає лічильник і кнопку без очікування.
 #pragma once
 
 #include <stdbool.h>
 #include "esp_err.h"
 #include "driver/gpio.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,8 +25,13 @@ typedef struct {
     bool reverse;                // поміняти CW і CCW місцями
 } encoder_config_t;
 
-// Налаштовує PCNT, кнопку і таймер опитування. Повертає чергу подій encoder_event_t.
-esp_err_t encoder_init(const encoder_config_t *cfg, QueueHandle_t *out_queue);
+// Налаштовує PCNT і кнопку
+esp_err_t encoder_init(const encoder_config_t *cfg);
+
+// Перевіряє лічильник і кнопку, не чекає. Викликати з головного циклу кожні 5-20 мс.
+// Повертає true і одну подію в *ev. Якщо подій кілька, викликайте, поки не поверне false.
+// Повороти між викликами не губляться: їх рахує апаратний лічильник.
+bool encoder_poll(encoder_event_t *ev);
 
 // Повертає назву події для логу
 const char *encoder_event_name(encoder_event_t ev);

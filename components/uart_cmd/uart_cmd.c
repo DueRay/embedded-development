@@ -3,8 +3,6 @@
 #include <string.h>
 #include "uart_cmd.h"
 #include "driver/uart_vfs.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "sdkconfig.h"
@@ -12,11 +10,15 @@
 static const char *TAG = "uart_cmd";
 
 #define RX_BUF_SIZE   256
-#define TASK_STACK    6144      // обробник DUMP форматує рядки через printf
-#define TASK_PRIO     4
+#define TX_BUF_SIZE   2048      // printf копіює дані в буфер і не чекає передачі
 
 static uart_port_t s_port;
-static uart_cmd_handler_t s_handler;
+static bool s_ready;
+
+/* Рядок, який зараз вводить користувач */
+static char s_line[UART_CMD_LINE_MAX + 1];
+static size_t s_len;
+static bool s_overflow;
 
 const char *uart_cmd_help_text(void)
 {
@@ -101,74 +103,67 @@ static void echo(const char *s, size_t n)
     uart_write_bytes(s_port, s, n);
 }
 
-static void uart_cmd_task(void *arg)
+bool uart_cmd_poll(uart_cmd_t *out)
 {
-    char line[UART_CMD_LINE_MAX + 1];
-    size_t len = 0;
-    bool overflow = false;
-    uint8_t rx[32];
-
-    for (;;) {
-        /* uart_read_bytes() чекає, поки прийде вся довжина. Тому спочатку чекаємо
-         * один байт, а потім забираємо тільки те, що вже є в буфері. */
-        int n = uart_read_bytes(s_port, rx, 1, portMAX_DELAY);
-        if (n <= 0) {
-            continue;
-        }
-        size_t avail = 0;
-        uart_get_buffered_data_len(s_port, &avail);
-        if (avail > 0) {
-            size_t more = avail < sizeof(rx) - 1 ? avail : sizeof(rx) - 1;
-            int m = uart_read_bytes(s_port, rx + 1, more, 0);
-            if (m > 0) {
-                n += m;
+    if (!s_ready) {
+        return false;
+    }
+    uint8_t b;
+    /* Таймаут 0: беремо тільки байти, які вже є в буфері драйвера */
+    while (uart_read_bytes(s_port, &b, 1, 0) == 1) {
+        char c = (char)b;
+        if (c == '\r' || c == '\n') {
+            /* CR, LF і CR+LF закінчують рядок. Порожній рядок ігноруємо. */
+            if (s_len == 0 && !s_overflow) {
+                continue;
             }
-        }
-        for (int i = 0; i < n; i++) {
-            char c = (char)rx[i];
-            if (c == '\r' || c == '\n') {
-                /* CR, LF і CR+LF закінчують рядок. Порожній рядок ігноруємо. */
-                if (len == 0 && !overflow) {
-                    continue;
-                }
-                echo("\r\n", 2);
-                line[len] = '\0';
-                if (overflow) {
-                    printf("ERROR: line is longer than %d characters\n", UART_CMD_LINE_MAX);
-                } else {
-                    uart_cmd_t cmd;
-                    if (uart_cmd_parse(line, &cmd)) {
-                        ESP_LOGI(TAG, "Команда: \"%s\"", line);
-                        s_handler(&cmd);
-                    }
-                }
-                fflush(stdout);
-                len = 0;
-                overflow = false;
-            } else if (c == '\b' || c == 0x7F) {
-                if (len > 0) {
-                    len--;
-                    echo("\b \b", 3);
-                }
-            } else if (isprint((unsigned char)c)) {
-                if (len < UART_CMD_LINE_MAX) {
-                    line[len++] = c;
-                    echo(&c, 1);
-                } else {
-                    overflow = true;
-                }
+            echo("\r\n", 2);
+            s_line[s_len] = '\0';
+            bool overflow = s_overflow;
+            s_len = 0;
+            s_overflow = false;
+            if (overflow) {
+                memset(out, 0, sizeof(*out));
+                out->type = UART_CMD_INVALID;
+                out->error = "line is too long";
+                return true;
+            }
+            if (uart_cmd_parse(s_line, out)) {
+                ESP_LOGI(TAG, "Команда: \"%s\"", s_line);
+                return true;
+            }
+        } else if (c == '\b' || c == 0x7F) {
+            if (s_len > 0) {
+                s_len--;
+                echo("\b \b", 3);
+            }
+        } else if (isprint((unsigned char)c)) {
+            if (s_len < UART_CMD_LINE_MAX) {
+                s_line[s_len++] = c;
+                echo(&c, 1);
+            } else {
+                s_overflow = true;
             }
         }
     }
+    return false;
 }
 
-esp_err_t uart_cmd_start(uart_port_t port, int baud, uart_cmd_handler_t handler)
+size_t uart_cmd_tx_free(void)
 {
-    if (s_handler) {
+    size_t n = 0;
+    if (s_ready) {
+        uart_get_tx_buffer_free_size(s_port, &n);
+    }
+    return n;
+}
+
+esp_err_t uart_cmd_init(uart_port_t port, int baud)
+{
+    if (s_ready) {
         return ESP_ERR_INVALID_STATE;
     }
     s_port = port;
-    s_handler = handler;
 
     /* Піни не змінюємо: для UART0 це піни консолі (USB-UART міст на платі) */
     const uart_config_t cfg = {
@@ -183,7 +178,7 @@ esp_err_t uart_cmd_start(uart_port_t port, int baud, uart_cmd_handler_t handler)
      * FIFO, тому спочатку чекаємо кінця передачі, щоб не обрізати лог. */
     fflush(stdout);
     uart_wait_tx_idle_polling(port);
-    ESP_RETURN_ON_ERROR(uart_driver_install(port, RX_BUF_SIZE, 0, 0, NULL, 0), TAG, "driver");
+    ESP_RETURN_ON_ERROR(uart_driver_install(port, RX_BUF_SIZE, TX_BUF_SIZE, 0, NULL, 0), TAG, "driver");
     ESP_RETURN_ON_ERROR(uart_param_config(port, &cfg), TAG, "config");
 
 #ifdef CONFIG_ESP_CONSOLE_UART_NUM
@@ -193,9 +188,7 @@ esp_err_t uart_cmd_start(uart_port_t port, int baud, uart_cmd_handler_t handler)
     }
 #endif
 
-    if (xTaskCreate(uart_cmd_task, "uart_cmd", TASK_STACK, NULL, TASK_PRIO, NULL) != pdPASS) {
-        return ESP_ERR_NO_MEM;
-    }
+    s_ready = true;
     ESP_LOGI(TAG, "UART%d, %d бод. Введіть HELP", (int)port, baud);
     return ESP_OK;
 }

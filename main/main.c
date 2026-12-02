@@ -2,6 +2,9 @@
 // BME280 вимірює T, H, P. DS1307 дає час. SSD1306 показує дані і меню.
 // Енкодер керує меню. Записи зберігаються в кільцевому буфері в RAM.
 // Команди UART: HELP, GET, SET, DUMP, CLEAR.
+//
+// Програма має один головний цикл і не створює задач. Цикл кожні LOOP_MS опитує
+// датчики, енкодер і UART без очікування. Інтерфейс і команда DUMP - автомати станів.
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -9,8 +12,6 @@
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
-#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -47,8 +48,8 @@ static const char *TAG = "app";
 
 /* ================= Час роботи циклу ================= */
 
-#define LOOP_MS           50            // максимальне очікування події енкодера
-#define SENSE_MS          250           // період читання RTC і датчика
+#define LOOP_MS           10            // період головного циклу
+#define SENSE_MS         250           // період читання RTC і датчика
 #define RETRY_MS          5000          // повторна ініціалізація датчика або дисплея після помилки
 #define IDLE_TIMEOUT_MS   (CONFIG_APP_IDLE_TIMEOUT_S * 1000)
 
@@ -61,7 +62,7 @@ static const uint32_t INTERVALS_S[] = {1, 2, 5, 10, 30, 60, 300, 600, 1800, 3600
 
 typedef enum { RTC_OK, RTC_ERROR, RTC_STOPPED } rtc_status_t;
 
-/* Дані, які читає і задача UART. Доступ тільки під s_lock.
+/* Стан застосунку. Читає і змінює тільки головний цикл.
  *
  * Час застосунку (time) за замовчуванням дорівнює показам RTC.
  * Час, який вводить користувач (меню SET TIME або команда SET), змінює тільки час
@@ -82,8 +83,18 @@ typedef struct {
 } app_state_t;
 
 static app_state_t s_st = { .rtc = RTC_ERROR, .interval_idx = DEFAULT_INTERVAL };
-static SemaphoreHandle_t s_lock;
-static volatile bool s_resync;           // задача UART змінила час або історію
+
+/* Автомат станів команди DUMP. Вивід іде частинами, щоб цикл не зупинявся на секунди. */
+typedef enum { DUMP_IDLE, DUMP_RUN } dump_mode_t;
+
+#define DUMP_ROW_MAX  64        // найдовший рядок CSV з запасом, байт
+
+static struct {
+    dump_mode_t mode;
+    record_t   *buf;            // копія історії на момент команди
+    size_t      count;
+    size_t      next;           // номер наступного рядка
+} s_dump;
 
 /* Автомат станів інтерфейсу */
 typedef enum { UI_BROWSE, UI_HIST, UI_INTERVAL, UI_TIME, UI_CLEAR } ui_mode_t;
@@ -94,7 +105,7 @@ static const char *const MENU_NAMES[MENU_COUNT] = {"MAIN", "HISTORY", "INTERVAL"
 #define TIME_FIELDS 6
 static const char *const TIME_FIELD_NAMES[TIME_FIELDS] = {"YEAR", "MONTH", "DAY", "HOUR", "MIN", "SEC"};
 
-/* Стан інтерфейсу змінює тільки головна задача */
+/* Стан інтерфейсу */
 static struct {
     ui_mode_t     mode;
     int           menu;         // menu_item_t у режимі UI_BROWSE
@@ -203,29 +214,7 @@ static void rtc_start_if_stopped(void)
 
 /* ================= Вимірювання і запис ================= */
 
-static app_state_t state_snapshot(void)
-{
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    app_state_t st = s_st;
-    xSemaphoreGive(s_lock);
-    return st;
-}
-
-static void app_time_update(int64_t now_ms);
-
-/* Задає час застосунку. DS1307 не змінюється. Викликають меню і задача UART. */
-static void app_set_time(const ds1307_time_t *t)
-{
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_st.manual = true;
-    s_st.manual_unix = ds1307_to_unix(t);
-    s_st.manual_ms = esp_timer_get_time() / 1000;
-    app_time_update(s_st.manual_ms);     // GET одразу після SET бачить новий час
-    xSemaphoreGive(s_lock);
-    s_resync = true;
-}
-
-/* Обчислює час застосунку. Викликати під s_lock. */
+/* Обчислює час застосунку */
 static void app_time_update(int64_t now_ms)
 {
     if (s_st.manual) {
@@ -239,6 +228,15 @@ static void app_time_update(int64_t now_ms)
         s_st.time = (ds1307_time_t){0};
         s_st.time_valid = false;
     }
+}
+
+/* Задає час застосунку. DS1307 не змінюється. Викликають меню і команда SET. */
+static void app_set_time(const ds1307_time_t *t)
+{
+    s_st.manual = true;
+    s_st.manual_unix = ds1307_to_unix(t);
+    s_st.manual_ms = esp_timer_get_time() / 1000;
+    app_time_update(s_st.manual_ms);     // GET одразу після SET бачить новий час
 }
 
 /* Читає RTC і датчик, оновлює спільний стан. Повертає true, якщо дані на екрані змінились. */
@@ -268,7 +266,6 @@ static bool sense(int64_t now_ms)
         }
     }
 
-    xSemaphoreTake(s_lock, portMAX_DELAY);
     app_state_t old = s_st;
     s_st.rtc = rtc;
     s_st.rtc_time = t;
@@ -277,8 +274,7 @@ static bool sense(int64_t now_ms)
     if (sensor_ok) {
         s_st.meas = m;
     }
-    app_state_t cur = s_st;
-    xSemaphoreGive(s_lock);
+    const app_state_t cur = s_st;
 
     /* Логуємо тільки зміну стану, а не кожну помилку */
     if (rtc != old.rtc) {
@@ -310,16 +306,15 @@ static bool sense(int64_t now_ms)
 
 static void log_record(void)
 {
-    app_state_t st = state_snapshot();
-    if (!st.sensor_ok) {
+    if (!s_st.sensor_ok) {
         ESP_LOGW(TAG, "Запис пропущено: датчик не працює");
         return;
     }
     record_t r = {
-        .timestamp = st.time_valid ? ds1307_to_unix(&st.time) : 0,
-        .temp_x100 = (int16_t)st.meas.temp_x100,
-        .hum_x100  = (uint16_t)st.meas.hum_x100,
-        .press_x10 = (uint16_t)((st.meas.press_pa + 5) / 10),
+        .timestamp = s_st.time_valid ? ds1307_to_unix(&s_st.time) : 0,
+        .temp_x100 = (int16_t)s_st.meas.temp_x100,
+        .hum_x100  = (uint16_t)s_st.meas.hum_x100,
+        .press_x10 = (uint16_t)((s_st.meas.press_pa + 5) / 10),
     };
     bool overwrite = history_add(&r);
 
@@ -495,12 +490,11 @@ static void redraw(void)
     if (!s_display_ok) {
         return;
     }
-    app_state_t st = state_snapshot();
     ssd1306_clear();
     switch (s_ui.mode) {
-    case UI_BROWSE:   draw_browse(&st);    break;
-    case UI_HIST:     draw_hist();         break;
-    case UI_INTERVAL: draw_interval(&st);  break;
+    case UI_BROWSE:   draw_browse(&s_st);   break;
+    case UI_HIST:     draw_hist();          break;
+    case UI_INTERVAL: draw_interval(&s_st); break;
     case UI_TIME:     draw_time_edit();    break;
     case UI_CLEAR:    draw_clear();        break;
     }
@@ -549,7 +543,6 @@ static void ui_back(void)
 
 static void ui_open(void)
 {
-    app_state_t st = state_snapshot();
     switch (s_ui.menu) {
     case MENU_MAIN:
         return;
@@ -558,11 +551,11 @@ static void ui_open(void)
         s_ui.mode = UI_HIST;
         break;
     case MENU_INTERVAL:
-        s_ui.interval_sel = st.interval_idx;
+        s_ui.interval_sel = s_st.interval_idx;
         s_ui.mode = UI_INTERVAL;
         break;
     case MENU_SET_TIME:
-        s_ui.time_edit = st.time_valid ? st.time : build_time();
+        s_ui.time_edit = s_st.time_valid ? s_st.time : build_time();
         if (!ds1307_time_is_valid(&s_ui.time_edit)) {
             s_ui.time_edit = (ds1307_time_t){ .year = 2026, .month = 1, .day = 1 };
         }
@@ -579,9 +572,7 @@ static void ui_open(void)
 
 static void set_interval(int idx, int64_t now_ms, int64_t *next_log_ms, int64_t last_log_ms)
 {
-    xSemaphoreTake(s_lock, portMAX_DELAY);
     s_st.interval_idx = idx;
-    xSemaphoreGive(s_lock);
 
     /* Наступний запис - через новий інтервал від попереднього запису */
     *next_log_ms = last_log_ms + (int64_t)INTERVALS_S[idx] * 1000;
@@ -655,40 +646,40 @@ static void ui_event(encoder_event_t ev, int64_t now_ms, int64_t *next_log_ms, i
     }
 }
 
-/* ================= Команди UART (задача uart_cmd) ================= */
+/* ================= Команди UART ================= */
 
 static void cmd_get(void)
 {
-    app_state_t st = state_snapshot();
+    const app_state_t *st = &s_st;
     char a[24], iv[12];
 
-    if (st.time_valid) {
-        fmt_datetime(a, sizeof(a), &st.time);
-        printf("time: %s (%s)\n", a, st.manual ? "set by user" : "RTC");
+    if (st->time_valid) {
+        fmt_datetime(a, sizeof(a), &st->time);
+        printf("time: %s (%s)\n", a, st->manual ? "set by user" : "RTC");
     } else {
         printf("time: unknown\n");
     }
-    if (st.rtc == RTC_OK) {
-        fmt_datetime(a, sizeof(a), &st.rtc_time);
+    if (st->rtc == RTC_OK) {
+        fmt_datetime(a, sizeof(a), &st->rtc_time);
         printf("rtc: %s\n", a);
     } else {
-        printf("rtc: %s\n", st.rtc == RTC_ERROR ? "RTC ERROR" : "RTC STOPPED");
+        printf("rtc: %s\n", st->rtc == RTC_ERROR ? "RTC ERROR" : "RTC STOPPED");
     }
-    if (st.sensor_ok) {
-        fmt_fixed(a, sizeof(a), st.meas.temp_x100, 2);
+    if (st->sensor_ok) {
+        fmt_fixed(a, sizeof(a), st->meas.temp_x100, 2);
         printf("T: %s C\n", a);
         if (bme280_has_humidity()) {
-            fmt_fixed(a, sizeof(a), (int32_t)st.meas.hum_x100, 2);
+            fmt_fixed(a, sizeof(a), (int32_t)st->meas.hum_x100, 2);
             printf("H: %s %%\n", a);
         } else {
             printf("H: --\n");
         }
-        fmt_fixed(a, sizeof(a), (int32_t)((st.meas.press_pa + 5) / 10), 1);
+        fmt_fixed(a, sizeof(a), (int32_t)((st->meas.press_pa + 5) / 10), 1);
         printf("P: %s hPa\n", a);
     } else {
         printf("sensor: SENSOR ERROR\n");
     }
-    fmt_interval(iv, sizeof(iv), INTERVALS_S[st.interval_idx]);
+    fmt_interval(iv, sizeof(iv), INTERVALS_S[st->interval_idx]);
     printf("log: %u of %u records, interval %s\n",
            (unsigned)history_count(), (unsigned)history_capacity(), iv);
 }
@@ -713,20 +704,30 @@ static void cmd_set(const uart_cmd_datetime_t *dt)
     ESP_LOGI(TAG, "Час застосунку (UART): %s. DS1307 не змінено", buf);
 }
 
-static void cmd_dump(void)
+/* DUMP_IDLE -> DUMP_RUN. 1000 записів - це приблизно 45 КБ, на 115200 бод вивід
+ * триває ~4 с. Тому dump_step() виводить кілька рядків за один прохід циклу. */
+static void dump_start(void)
 {
-    /* Копія буфера: головний цикл може додавати записи, поки йде вивід */
+    /* Копія історії: поки йде вивід, цикл може додати нові записи */
     size_t n = history_count();
-    record_t *buf = malloc((n ? n : 1) * sizeof(record_t));
-    if (!buf) {
+    s_dump.buf = malloc((n ? n : 1) * sizeof(record_t));
+    if (!s_dump.buf) {
         printf("ERROR: no memory\n");
         return;
     }
-    n = history_copy(buf, n);
-
+    s_dump.count = history_copy(s_dump.buf, n);
+    s_dump.next = 0;
+    s_dump.mode = DUMP_RUN;
+    /* Інформаційні повідомлення не змішуються з рядками CSV */
+    esp_log_level_set(TAG, ESP_LOG_WARN);
     printf("idx,timestamp,datetime,temp_C,hum_pct,press_hPa\n");
-    for (size_t i = 0; i < n; i++) {
-        const record_t *r = &buf[i];
+}
+
+/* DUMP_RUN: виводить рядки, поки є місце в буфері передачі UART. Не чекає. */
+static void dump_step(void)
+{
+    while (s_dump.next < s_dump.count && uart_cmd_tx_free() >= DUMP_ROW_MAX) {
+        const record_t *r = &s_dump.buf[s_dump.next];
         char dt[24] = "", tc[12], hc[12], pc[12];
         if (r->timestamp) {
             fmt_timestamp(dt, sizeof(dt), r->timestamp);
@@ -734,14 +735,25 @@ static void cmd_dump(void)
         fmt_fixed(tc, sizeof(tc), r->temp_x100, 2);
         fmt_fixed(hc, sizeof(hc), r->hum_x100, 2);
         fmt_fixed(pc, sizeof(pc), r->press_x10, 1);
-        printf("%u,%" PRIu32 ",%s,%s,%s,%s\n", (unsigned)i, r->timestamp, dt, tc, hc, pc);
+        printf("%u,%" PRIu32 ",%s,%s,%s,%s\n", (unsigned)s_dump.next, r->timestamp, dt, tc, hc, pc);
+        fflush(stdout);
+        s_dump.next++;
     }
-    free(buf);
-    ESP_LOGI(TAG, "DUMP: %u записів", (unsigned)n);
+    if (s_dump.next < s_dump.count) {
+        return;
+    }
+    /* DUMP_RUN -> DUMP_IDLE */
+    free(s_dump.buf);
+    s_dump.buf = NULL;
+    s_dump.mode = DUMP_IDLE;
+    esp_log_level_set(TAG, ESP_LOG_INFO);
+    ESP_LOGI(TAG, "DUMP: %u записів", (unsigned)s_dump.count);
 }
 
-static void on_command(const uart_cmd_t *cmd)
+/* Виконує команду. Повертає true, якщо треба перемалювати екран. */
+static bool on_command(const uart_cmd_t *cmd)
 {
+    bool changed = false;
     switch (cmd->type) {
     case UART_CMD_HELP:
         fputs(uart_cmd_help_text(), stdout);
@@ -751,20 +763,23 @@ static void on_command(const uart_cmd_t *cmd)
         break;
     case UART_CMD_SET:
         cmd_set(&cmd->dt);
+        changed = true;
         break;
     case UART_CMD_DUMP:
-        cmd_dump();
+        dump_start();
         break;
     case UART_CMD_CLEAR:
         history_clear();
         printf("OK: history cleared\n");
         ESP_LOGI(TAG, "Історію очищено (UART)");
-        s_resync = true;
+        changed = true;
         break;
     case UART_CMD_INVALID:
         printf("ERROR: %s\n", cmd->error);
         break;
     }
+    fflush(stdout);
+    return changed;
 }
 
 /* ================= main ================= */
@@ -776,9 +791,6 @@ static int64_t now_ms(void)
 
 void app_main(void)
 {
-    s_lock = xSemaphoreCreateMutex();
-    configASSERT(s_lock);
-
     /* 1. Шина I2C */
     ESP_ERROR_CHECK(i2c_bus_init(I2C_PORT, PIN_SDA, PIN_SCL));
     i2c_bus_scan();
@@ -799,11 +811,10 @@ void app_main(void)
         .pin_a = ENC_PIN_A, .pin_b = ENC_PIN_B, .pin_sw = ENC_PIN_SW,
         .edges_per_detent = ENC_EDGES, .reverse = false,
     };
-    QueueHandle_t enc_q;
-    ESP_ERROR_CHECK(encoder_init(&enc_cfg, &enc_q));
+    ESP_ERROR_CHECK(encoder_init(&enc_cfg));
 
     /* 7. UART */
-    ESP_ERROR_CHECK(uart_cmd_start(CMD_UART, CMD_BAUD, on_command));
+    ESP_ERROR_CHECK(uart_cmd_init(CMD_UART, CMD_BAUD));
 
     int64_t t = now_ms();
     int64_t last_sense_ms = t - SENSE_MS;
@@ -813,20 +824,17 @@ void app_main(void)
     int64_t last_input_ms = t;
     bool dirty = true;
 
+    /* Головний цикл. Кожен крок перевіряє свою умову і не чекає. */
     for (;;) {
         t = now_ms();
 
-        /* Зчитує RTC і датчик */
-        if (t - last_sense_ms >= SENSE_MS || s_resync) {
+        /* 1. Зчитує RTC і датчик */
+        if (t - last_sense_ms >= SENSE_MS) {
             last_sense_ms = t;
             dirty |= sense(t);
         }
-        if (s_resync) {
-            s_resync = false;
-            dirty = true;
-        }
 
-        /* Якщо минув інтервал запису, додає запис в історію */
+        /* 2. Якщо минув інтервал запису, додає запис в історію */
         if (t >= next_log_ms) {
             /* Свіжі покази: інакше час запису відстає до SENSE_MS і крок між
              * мітками часу стає 9 або 11 с замість 10 с */
@@ -834,7 +842,7 @@ void app_main(void)
             last_sense_ms = t;
             log_record();
             last_log_ms = t;
-            uint32_t iv = INTERVALS_S[state_snapshot().interval_idx];
+            uint32_t iv = INTERVALS_S[s_st.interval_idx];
             next_log_ms += (int64_t)iv * 1000;
             if (next_log_ms <= t) {
                 next_log_ms = t + (int64_t)iv * 1000;
@@ -842,18 +850,26 @@ void app_main(void)
             dirty = true;
         }
 
-        /* Обробляє події енкодера. Чекаємо до LOOP_MS на першу подію. */
+        /* 3. Обробляє всі нові події енкодера */
         encoder_event_t ev;
-        TickType_t wait = pdMS_TO_TICKS(LOOP_MS);
-        while (xQueueReceive(enc_q, &ev, wait) == pdTRUE) {
-            wait = 0;
+        while (encoder_poll(&ev)) {
             t = now_ms();
             last_input_ms = t;
             ui_event(ev, t, &next_log_ms, last_log_ms);
             dirty = true;
         }
 
-        /* Таймаут бездіяльності: повертає на головний екран */
+        /* 4. UART: поки йде DUMP, нові команди чекають у буфері драйвера */
+        if (s_dump.mode == DUMP_RUN) {
+            dump_step();
+        } else {
+            uart_cmd_t cmd;
+            if (uart_cmd_poll(&cmd)) {
+                dirty |= on_command(&cmd);
+            }
+        }
+
+        /* 5. Таймаут бездіяльності: повертає на головний екран */
         t = now_ms();
         if ((s_ui.mode != UI_BROWSE || s_ui.menu != MENU_MAIN) &&
             t - last_input_ms >= IDLE_TIMEOUT_MS) {
@@ -863,17 +879,20 @@ void app_main(void)
             dirty = true;
         }
 
-        /* Дисплей міг втратити живлення: повторна ініціалізація */
+        /* 6. Дисплей міг втратити живлення: повторна ініціалізація */
         if (!s_display_ok && t - last_display_retry_ms >= RETRY_MS) {
             last_display_retry_ms = t;
             s_display_ok = ssd1306_init(OLED_ADDR, I2C_FAST_HZ) == ESP_OK;
             dirty |= s_display_ok;
         }
 
-        /* Перемальовує екран */
+        /* 7. Перемальовує екран */
         if (dirty) {
             redraw();
             dirty = false;
         }
+
+        /* Пауза дає час системним задачам ESP-IDF (інакше спрацює сторожовий таймер) */
+        vTaskDelay(pdMS_TO_TICKS(LOOP_MS));
     }
 }
