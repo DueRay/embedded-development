@@ -62,14 +62,14 @@ The program keeps its own app time. The screen, the records and the `GET` comman
 - By default, the app time is the time from the DS1307.
 - At start, if the DS1307 is stopped (CH bit = 1) or has incorrect data, the program writes the firmware build time to the DS1307. This starts the clock. The log shows the old register values and the build time.
 - A time that you enter (the SET TIME menu or the `SET` command) changes only the app time. The program does not write this time to the DS1307.
-- After you enter a time, the `esp_timer` counts the app time from your value. Thus the app time continues when the RTC is stopped or does not respond.
+- After you enter a time, the program adds the time since your entry to your value. The system clock (`esp_timer_get_time()`) gives this time. Thus the app time continues when the RTC is stopped or does not respond.
 - After a restart, the app time comes from the DS1307 again.
 
 ### Program flow
 
 At start, the program initializes the I²C bus, the display, the RTC, the BME280, the history, the encoder and the UART, in this sequence.
 
-The program has one main loop and no other tasks, mutexes or queues. Each step of the loop examines a condition and does not wait. The loop does these steps every 10 ms:
+The program has one main loop in `app_main` and no other tasks, mutexes, queues or timer callbacks. Each step of the loop examines a condition and does not wait. After the last step, the loop waits 10 ms with `vTaskDelay()`. This pause gives time to the ESP-IDF system tasks, and the watchdog does not reset the chip. The loop does these steps:
 
 1. It reads the RTC and the sensor every 250 ms.
 2. When the record interval is over, it adds a record to the history. It writes each record to the log with `ESP_LOGI`.
@@ -78,7 +78,7 @@ The program has one main loop and no other tasks, mutexes or queues. Each step o
 5. It goes back to the main screen after the idle timeout.
 6. It draws the screen again if the data changed.
 
-`DUMP` is a state machine with 2 states: `DUMP_IDLE` and `DUMP_RUN`. 1000 records are approximately 45 KB, and at 115200 baud the output takes approximately 4 s. In the `DUMP_RUN` state, each pass of the loop prints only the lines that fit in the UART transmit buffer. Thus the encoder, the display and the records continue to operate during `DUMP`.
+`DUMP` is a state machine with 2 states: `DUMP_IDLE` and `DUMP_RUN`. 1000 records are approximately 54 KB, and at 115200 baud the output takes approximately 5 s. In the `DUMP_RUN` state, each pass of the loop prints only the lines that fit in the UART transmit buffer. Thus the encoder, the display and the records continue to operate during `DUMP`.
 
 The interface is a state machine (`ui_mode_t`) with 5 states: `UI_BROWSE`, `UI_HIST`, `UI_INTERVAL`, `UI_TIME`, `UI_CLEAR`. If you do not touch the encoder for 30 s, the device goes back to the main screen. To change the timeout, set `APP_IDLE_TIMEOUT_S` in `idf.py menuconfig` → *Weather logger*.
 
